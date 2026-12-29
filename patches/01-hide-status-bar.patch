@@ -1,0 +1,337 @@
+diff --git a/app/src/main/java/org/mozilla/fenix/HomeActivity.kt b/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
+index baa3c67..dee4621 100644
+--- a/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
++++ b/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
+@@ -111,8 +111,10 @@ import org.mozilla.fenix.bindings.HomepageTabBinding
+ import org.mozilla.fenix.bindings.NormalTabToolbarMenuHighlightBinding
+ import org.mozilla.fenix.bindings.PendingExtensionUpdateBinding
+ import org.mozilla.fenix.bookmarks.DesktopFolders
++import org.mozilla.fenix.browser.BaseBrowserFragment
+ import org.mozilla.fenix.browser.BrowserFragment
+ import org.mozilla.fenix.browser.BrowserFragmentDirections
++import org.mozilla.fenix.browser.StatusBarVisibilityHelper
+ import org.mozilla.fenix.browser.browsingmode.BrowsingMode
+ import org.mozilla.fenix.browser.browsingmode.BrowsingModeManager
+ import org.mozilla.fenix.browser.browsingmode.DefaultBrowsingModeManager
+@@ -913,6 +915,21 @@ open class HomeActivity : LocaleAwareAppCompatActivity(), NavHostActivity, Crash
+         showPendingSendToDevicesIfPossible()
+     }
+ 
++    override fun onWindowFocusChanged(hasFocus: Boolean) {
++        super.onWindowFocusChanged(hasFocus)
++        if (hasFocus) {
++            val navHostFragment = supportFragmentManager.findFragmentById(R.id.container) as? NavHostFragment
++            val currentFragment = navHostFragment?.childFragmentManager?.primaryNavigationFragment
++            if (currentFragment is BaseBrowserFragment &&
++                currentFragment.isResumed &&
++                !currentFragment.isInFullScreenMode() &&
++                components.settings.shouldHideStatusBar
++            ) {
++                StatusBarVisibilityHelper.apply(this, hide = true)
++            }
++        }
++    }
++
+     override fun onRestart() {
+         super.onRestart()
+ 
+diff --git a/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt b/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
+index 186f672..37a35fd 100644
+--- a/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
++++ b/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
+@@ -18,6 +18,7 @@ import android.view.Gravity
+ import android.view.LayoutInflater
+ import android.view.View
+ import android.view.ViewGroup
++import android.view.WindowManager
+ import android.view.accessibility.AccessibilityManager
+ import androidx.activity.result.ActivityResultLauncher
+ import androidx.annotation.CallSuper
+@@ -2208,6 +2209,16 @@ abstract class BaseBrowserFragment :
+                 )
+             )
+         }
++
++        activity?.let {
++            if (!isInFullScreenMode()) {
++                StatusBarVisibilityHelper.apply(
++                    activity = it,
++                    hide = requireComponents.settings.shouldHideStatusBar,
++                    restorePersistentInsets = true,
++                )
++            }
++        }
+     }
+ 
+     @CallSuper
+@@ -2235,6 +2246,16 @@ abstract class BaseBrowserFragment :
+                 fullScreenChanged(false)
+             }
+         }
++
++        activity?.let {
++            if (requireComponents.settings.shouldHideStatusBar) {
++                StatusBarVisibilityHelper.apply(
++                    activity = it,
++                    hide = false,
++                    restorePersistentInsets = false,
++                )
++            }
++        }
+     }
+ 
+     @CallSuper
+@@ -2407,12 +2428,19 @@ abstract class BaseBrowserFragment :
+         pipFeature?.onPictureInPictureModeChanged(isInPipMode)
+     }
+ 
++    internal fun isInFullScreenMode(): Boolean = fullScreenFeature.get()?.isFullScreen == true
++
+     @VisibleForTesting
+     internal fun viewportFitChange(layoutInDisplayCutoutMode: Int) {
+         val activity = activity ?: return
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activity.isEdgeToEdgeDisabled()) {
+             val layoutParams = activity.window.attributes
+-            layoutParams.layoutInDisplayCutoutMode = layoutInDisplayCutoutMode
++            layoutParams.layoutInDisplayCutoutMode =
++                if (requireComponents.settings.shouldHideStatusBar) {
++                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
++                } else {
++                    layoutInDisplayCutoutMode
++                }
+             activity.window.attributes = layoutParams
+         }
+     }
+@@ -2455,6 +2483,13 @@ abstract class BaseBrowserFragment :
+                 }
+             }
+             collapseBrowserView()
++
++            if (isResumed && requireComponents.settings.shouldHideStatusBar) {
++                StatusBarVisibilityHelper.apply(
++                    activity = activity,
++                    hide = true,
++                )
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/java/org/mozilla/fenix/browser/StatusBarVisibilityHelper.kt b/app/src/main/java/org/mozilla/fenix/browser/StatusBarVisibilityHelper.kt
+new file mode 100644
+index 0000000..fd0476d
+--- /dev/null
++++ b/app/src/main/java/org/mozilla/fenix/browser/StatusBarVisibilityHelper.kt
+@@ -0,0 +1,108 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++package org.mozilla.fenix.browser
++
++import android.app.Activity
++import android.os.Build
++import android.view.View
++import android.view.Window
++import android.view.WindowManager
++import androidx.core.view.ViewCompat
++import androidx.core.view.WindowInsetsCompat
++import androidx.core.view.WindowInsetsControllerCompat
++import mozilla.components.support.ktx.android.content.isEdgeToEdgeDisabled
++import mozilla.components.support.ktx.android.view.setupPersistentInsets
++
++/**
++ * Controls status bar visibility and top display-cutout padding for browser screens.
++ */
++object StatusBarVisibilityHelper {
++
++    /**
++     * Shows or hides the status bar for [activity].
++     *
++     * When [hide] is true, the status bar uses transient swipe behavior so users can pull down
++     * from the top edge to briefly reveal system indicators without shifting web content.
++     */
++    fun apply(
++        activity: Activity,
++        hide: Boolean,
++        restorePersistentInsets: Boolean = true,
++    ) {
++        val window = activity.window
++        val controller = WindowInsetsControllerCompat(window, window.decorView)
++
++        if (hide) {
++            controller.systemBarsBehavior =
++                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++            controller.hide(WindowInsetsCompat.Type.statusBars())
++
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activity.isEdgeToEdgeDisabled()) {
++                val layoutParams = window.attributes
++                if (layoutParams.layoutInDisplayCutoutMode !=
++                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
++                ) {
++                    layoutParams.layoutInDisplayCutoutMode =
++                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
++                    window.attributes = layoutParams
++                }
++            }
++
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                setupBrowserInsetsWithoutTopCutout(window)
++            }
++        } else {
++            controller.show(WindowInsetsCompat.Type.statusBars())
++
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && activity.isEdgeToEdgeDisabled()) {
++                val layoutParams = window.attributes
++                if (layoutParams.layoutInDisplayCutoutMode !=
++                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
++                ) {
++                    layoutParams.layoutInDisplayCutoutMode =
++                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
++                    window.attributes = layoutParams
++                }
++            }
++
++            if (restorePersistentInsets && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                window.setupPersistentInsets()
++            }
++        }
++    }
++
++    /**
++     * Applies persistent left, right, and bottom system bar / cutout insets while omitting top
++     * inset padding so hiding the status bar leaves no blank strip around display cutouts.
++     */
++    fun setupBrowserInsetsWithoutTopCutout(window: Window) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
++
++        val rootView = window.decorView.findViewById<View>(android.R.id.content)
++
++        ViewCompat.setOnApplyWindowInsetsListener(rootView) { _, windowInsets ->
++            val isInImmersiveMode =
++                window.attributes.flags and WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS != 0
++
++            if (isInImmersiveMode) {
++                rootView.setPadding(0, 0, 0, 0)
++            } else {
++                val persistentInsets = windowInsets.getInsets(
++                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
++                )
++                rootView.setPadding(
++                    persistentInsets.left,
++                    0,
++                    persistentInsets.right,
++                    persistentInsets.bottom,
++                )
++            }
++
++            windowInsets
++        }
++
++        ViewCompat.requestApplyInsets(rootView)
++    }
++}
+diff --git a/app/src/main/java/org/mozilla/fenix/e2e/EdgeToEdgeFragmentLifecycleCallbacks.kt b/app/src/main/java/org/mozilla/fenix/e2e/EdgeToEdgeFragmentLifecycleCallbacks.kt
+index 57f0e23..30f8981 100644
+--- a/app/src/main/java/org/mozilla/fenix/e2e/EdgeToEdgeFragmentLifecycleCallbacks.kt
++++ b/app/src/main/java/org/mozilla/fenix/e2e/EdgeToEdgeFragmentLifecycleCallbacks.kt
+@@ -21,6 +21,9 @@ import androidx.navigation.fragment.NavHostFragment
+ import mozilla.components.feature.qr.QrFragment
+ import mozilla.components.support.ktx.android.view.clearPersistentInsets
+ import mozilla.components.support.ktx.android.view.setupPersistentInsets
++import org.mozilla.fenix.browser.BaseBrowserFragment
++import org.mozilla.fenix.browser.StatusBarVisibilityHelper
++import org.mozilla.fenix.ext.components
+ 
+ /**
+  * [FragmentLifecycleCallbacks] delegate for configuring the container activity as edge-to-edge or not to match how the
+@@ -56,8 +59,11 @@ class EdgeToEdgeFragmentLifecycleCallbacks : FragmentLifecycleCallbacks() {
+             // Change the edge-to-edge behavior immediately after the new fragment is attached
+             // to ensure an immediate change.
+             fragment.view?.doOnAttach {
+-                when (fragment is SystemInsetsPaddedFragment) {
+-                    true -> setupPersistentInsets()
++                when {
++                    fragment is BaseBrowserFragment &&
++                        fragment.requireContext().components.settings.shouldHideStatusBar ->
++                        StatusBarVisibilityHelper.setupBrowserInsetsWithoutTopCutout(this)
++                    fragment is SystemInsetsPaddedFragment -> setupPersistentInsets()
+                     else -> clearPersistentInsets()
+                 }
+             }
+diff --git a/app/src/main/java/org/mozilla/fenix/settings/CustomizationFragment.kt b/app/src/main/java/org/mozilla/fenix/settings/CustomizationFragment.kt
+index 94a0c80..ef47491 100644
+--- a/app/src/main/java/org/mozilla/fenix/settings/CustomizationFragment.kt
++++ b/app/src/main/java/org/mozilla/fenix/settings/CustomizationFragment.kt
+@@ -479,6 +479,11 @@ class CustomizationFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFrag
+ 
+     private fun setupOtherCustomizationCategory() {
+ 
++        requirePreference<SwitchPreferenceCompat>(R.string.pref_key_hide_status_bar).apply {
++            isChecked = context.components.settings.shouldHideStatusBar
++            onPreferenceChangeListener = SharedPreferenceUpdater()
++        }
++
+         requirePreference<SwitchPreferenceCompat>(R.string.pref_key_show_fullscreen_toast).apply {
+             isChecked = context.components.settings.shouldShowFullScreenToast
+             onPreferenceChangeListener = SharedPreferenceUpdater()
+diff --git a/app/src/main/java/org/mozilla/fenix/utils/Settings.kt b/app/src/main/java/org/mozilla/fenix/utils/Settings.kt
+index 78d9607..c827652 100644
+--- a/app/src/main/java/org/mozilla/fenix/utils/Settings.kt
++++ b/app/src/main/java/org/mozilla/fenix/utils/Settings.kt
+@@ -1679,6 +1679,11 @@ class Settings(
+         default = true,
+     )
+ 
++    var shouldHideStatusBar by booleanPreference(
++        appContext.getPreferenceKey(R.string.pref_key_hide_status_bar),
++        default = true,
++    )
++
+     var shouldShowFullScreenToast by booleanPreference(
+         appContext.getPreferenceKey(R.string.pref_key_show_fullscreen_toast),
+         default = true,
+diff --git a/app/src/main/res/values-ko/bluebook_strings.xml b/app/src/main/res/values-ko/bluebook_strings.xml
+new file mode 100644
+index 0000000..ace5d01
+--- /dev/null
++++ b/app/src/main/res/values-ko/bluebook_strings.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<resources>
++    <string name="preferences_hide_status_bar">상태표시줄 숨기기</string>
++    <string name="preferences_hide_status_bar_description">웹페이지 탐색 중 상태표시줄을 항상 숨깁니다</string>
++</resources>
+diff --git a/app/src/main/res/values/bluebook_strings.xml b/app/src/main/res/values/bluebook_strings.xml
+new file mode 100644
+index 0000000..5783dc7
+--- /dev/null
++++ b/app/src/main/res/values/bluebook_strings.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<resources>
++    <string name="pref_key_hide_status_bar" translatable="false">pref_key_hide_status_bar</string>
++    <string name="preferences_hide_status_bar">Hide status bar</string>
++    <string name="preferences_hide_status_bar_description">Always hide the status bar while browsing web pages</string>
++</resources>
+diff --git a/app/src/main/res/xml/customization_preferences.xml b/app/src/main/res/xml/customization_preferences.xml
+index 9d1abe1..58f53d6 100644
+--- a/app/src/main/res/xml/customization_preferences.xml
++++ b/app/src/main/res/xml/customization_preferences.xml
+@@ -203,6 +203,11 @@
+         app:allowDividerAbove="true"
+         app:iconSpaceReserved="false"
+         >
++        <androidx.preference.SwitchPreferenceCompat
++            android:defaultValue="true"
++            android:key="@string/pref_key_hide_status_bar"
++            android:summary="@string/preferences_hide_status_bar_description"
++            android:title="@string/preferences_hide_status_bar" />
+         <androidx.preference.SwitchPreferenceCompat
+             android:key="@string/pref_key_show_fullscreen_toast"
+             android:title="@string/preferences_show_fullscreen_toast" />

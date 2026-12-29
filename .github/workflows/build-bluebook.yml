@@ -1,0 +1,304 @@
+name: Build Bluebook Browser
+
+on:
+  schedule:
+    # Twice daily: 07:00 UTC (16:00 KST) and 19:00 UTC (04:00 KST)
+    - cron: '0 7,19 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force rebuild even if a Bluebook release already exists for this tag'
+        required: false
+        default: false
+        type: boolean
+      upstream_tag:
+        description: 'Specific upstream Iceraven release tag (leave empty for latest release)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build-bluebook
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    name: Check Iceraven upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      version: ${{ steps.check.outputs.version }}
+      bluebook_tag: ${{ steps.check.outputs.bluebook_tag }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Compare upstream tag against existing Bluebook releases
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force_build || 'false' }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag || '' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${REQUESTED_TAG}" ]]; then
+            UPSTREAM_TAG="${REQUESTED_TAG}"
+            echo "Using requested upstream tag: ${UPSTREAM_TAG}"
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/fork-maintainers/iceraven-browser/releases/tags/${UPSTREAM_TAG}" \
+              > /dev/null
+          else
+            UPSTREAM_TAG="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/fork-maintainers/iceraven-browser/releases/latest" \
+              | jq -r '.tag_name')"
+          fi
+
+          if [[ -z "${UPSTREAM_TAG}" || "${UPSTREAM_TAG}" == "null" ]]; then
+            echo "ERROR: Failed to resolve upstream Iceraven release tag." >&2
+            exit 1
+          fi
+
+          VERSION="${UPSTREAM_TAG#iceraven-}"
+          BLUEBOOK_TAG="bluebook-${VERSION}"
+
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "bluebook_tag=${BLUEBOOK_TAG}" >> "${GITHUB_OUTPUT}"
+
+          HTTP_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${BLUEBOOK_TAG}")"
+
+          if [[ "${HTTP_STATUS}" == "200" && "${FORCE_BUILD}" != "true" ]]; then
+            echo "Release ${BLUEBOOK_TAG} already exists and force_build=false. Skipping build."
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Proceeding with build for ${UPSTREAM_TAG} -> ${BLUEBOOK_TAG} (existing HTTP=${HTTP_STATUS}, force_build=${FORCE_BUILD})."
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  build-and-release:
+    name: Build, sign, and release Bluebook APK
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Verify required signing secrets are configured
+        env:
+          BLUEBOOK_SIGNING_KEY: ${{ secrets.BLUEBOOK_SIGNING_KEY }}
+          BLUEBOOK_KEY_ALIAS: ${{ secrets.BLUEBOOK_KEY_ALIAS }}
+          BLUEBOOK_KEYSTORE_PASSWORD: ${{ secrets.BLUEBOOK_KEYSTORE_PASSWORD }}
+          BLUEBOOK_KEY_PASSWORD: ${{ secrets.BLUEBOOK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -z "${BLUEBOOK_SIGNING_KEY}" ]] && missing+=("BLUEBOOK_SIGNING_KEY")
+          [[ -z "${BLUEBOOK_KEY_ALIAS}" ]] && missing+=("BLUEBOOK_KEY_ALIAS")
+          [[ -z "${BLUEBOOK_KEYSTORE_PASSWORD}" ]] && missing+=("BLUEBOOK_KEYSTORE_PASSWORD")
+          [[ -z "${BLUEBOOK_KEY_PASSWORD}" ]] && missing+=("BLUEBOOK_KEY_PASSWORD")
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "ERROR: Missing required GitHub Secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+          echo "All 4 signing secrets are present."
+
+      - name: Checkout Bluebook builder repository
+        uses: actions/checkout@v7
+        with:
+          path: builder
+
+      - name: Checkout upstream Iceraven tag
+        uses: actions/checkout@v7
+        with:
+          repository: fork-maintainers/iceraven-browser
+          ref: ${{ needs.check-upstream.outputs.upstream_tag }}
+          path: upstream
+          submodules: 'true'
+          fetch-depth: 1
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: temurin
+
+      - name: Install Android SDK and NDK
+        working-directory: upstream
+        run: ./automation/iceraven/install-sdk.sh
+
+      - name: Inspect runner memory
+        run: free -h
+
+      - name: Prepare Iceraven android-components and Python venv
+        working-directory: upstream
+        run: |
+          ./automation/iceraven/patch_android_components.sh
+          ./automation/iceraven/setup_venv.sh
+
+      - name: Apply Bluebook customizations and patches
+        run: |
+          chmod +x builder/scripts/customize-bluebook.sh
+          ./builder/scripts/customize-bluebook.sh upstream
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build forkRelease APK (arm64-v8a)
+        working-directory: upstream
+        env:
+          VERSION: ${{ needs.check-upstream.outputs.version }}
+          GRADLE_OPTS: -Dorg.gradle.jvmargs="-XX:MaxMetaspaceSize=4g -Xms1g -Xmx7g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dev/stderr"
+        run: |
+          /usr/bin/time -v ./gradlew app:assembleForkRelease -PversionName="${VERSION}" --stacktrace --no-daemon
+
+      - name: Sign release APK
+        id: sign_apk
+        uses: akliuxingyuan/sign-android-release@v2.0.1
+        with:
+          releaseDir: upstream/gradle/build/app/outputs/apk/forkRelease/
+          signingKey: ${{ secrets.BLUEBOOK_SIGNING_KEY }}
+          keyAlias: ${{ secrets.BLUEBOOK_KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.BLUEBOOK_KEYSTORE_PASSWORD }}
+          keyPassword: ${{ secrets.BLUEBOOK_KEY_PASSWORD }}
+
+      - name: Stage, verify APK signature & package ID, and prepare release notes
+        env:
+          VERSION: ${{ needs.check-upstream.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+          BLUEBOOK_TAG: ${{ needs.check-upstream.outputs.bluebook_tag }}
+          SIGNED_FILE: ${{ steps.sign_apk.outputs.signedFile }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist_apks
+
+          SRC_APK="${SIGNED_FILE}"
+          if [[ -z "${SRC_APK}" || ! -f "${SRC_APK}" ]]; then
+            SRC_APK="upstream/gradle/build/app/outputs/apk/forkRelease/app-arm64-v8a-forkRelease.apk"
+          fi
+          if [[ ! -f "${SRC_APK}" ]]; then
+            echo "ERROR: Built APK not found at ${SRC_APK}" >&2
+            ls -la upstream/gradle/build/app/outputs/apk/forkRelease/ || true
+            exit 1
+          fi
+
+          OUT_APK="dist_apks/Bluebook-${VERSION}-arm64-v8a.apk"
+          cp "${SRC_APK}" "${OUT_APK}"
+
+          # Locate apksigner and aapt2 from Android SDK build-tools
+          BUILD_TOOLS_DIR="$(find "${HOME}/android-sdk/android-sdk-linux/build-tools" "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "${BUILD_TOOLS_DIR}" ]]; then
+            echo "==> Verifying APK signature with apksigner"
+            "${BUILD_TOOLS_DIR}/apksigner" verify --print-certs "${OUT_APK}"
+
+            echo "==> Verifying APK package ID with aapt2"
+            BADGING="$("${BUILD_TOOLS_DIR}/aapt2" dump badging "${OUT_APK}")"
+            echo "${BADGING}" | head -n 5
+            if ! echo "${BADGING}" | grep -Fq "package: name='io.github.vanheesu.bluebook'"; then
+              echo "ERROR: Unexpected package ID in built APK!" >&2
+              exit 1
+            fi
+          else
+            echo "WARN: Android build-tools directory not found; skipping apksigner/aapt2 check." >&2
+          fi
+
+          (cd dist_apks && sha256sum "Bluebook-${VERSION}-arm64-v8a.apk" > "Bluebook-${VERSION}-arm64-v8a.apk.sha256")
+          FENIX_VERSION="$(tr -d '\r\n' < upstream/version.txt)"
+
+          cat <<EOF > release_notes.md
+          ## Release Info
+
+          - **Bluebook:** \`${BLUEBOOK_TAG}\`
+          - **Upstream Iceraven:** [\`${UPSTREAM_TAG}\`](https://github.com/fork-maintainers/iceraven-browser/releases/tag/${UPSTREAM_TAG})
+          - **Fenix Base:** \`${FENIX_VERSION}\`
+          - **Package ID:** \`io.github.vanheesu.bluebook\`
+          - **ABI:** \`arm64-v8a\`
+
+          ## Customizations
+
+          - Always hide status bar while browsing web pages (toggle: Settings → Customize → Others → Hide status bar)
+          - Transient swipe from top edge to temporarily reveal status bar
+          - Preserves \`Iceraven_Addon_Collection\` for full extension compatibility
+          EOF
+
+      - name: Upload APK to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.check-upstream.outputs.bluebook_tag }}
+          name: Bluebook ${{ needs.check-upstream.outputs.version }}
+          draft: false
+          prerelease: false
+          body_path: release_notes.md
+          files: |
+            dist_apks/Bluebook-${{ needs.check-upstream.outputs.version }}-arm64-v8a.apk
+            dist_apks/Bluebook-${{ needs.check-upstream.outputs.version }}-arm64-v8a.apk.sha256
+
+  notify-failure:
+    name: Create GitHub Issue on build failure
+    needs: [check-upstream, build-and-release]
+    if: always() && (needs.check-upstream.result == 'failure' || needs.build-and-release.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create or update failure tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag || inputs.upstream_tag || 'unknown' }}
+          CHECK_RESULT: ${{ needs.check-upstream.result }}
+          BUILD_RESULT: ${{ needs.build-and-release.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          TITLE="Bluebook build failed: ${UPSTREAM_TAG}"
+
+          EXISTING_ISSUE="$(gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --state open \
+            --search "in:title \"${TITLE}\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"${TITLE}\") | .number" \
+            | head -n 1 || true)"
+
+          BODY="$(cat <<EOF
+          Automated Bluebook build failed.
+
+          - **Upstream Tag:** \`${UPSTREAM_TAG}\`
+          - **Trigger Event:** \`${EVENT_NAME}\`
+          - **check-upstream:** \`${CHECK_RESULT}\`
+          - **build-and-release:** \`${BUILD_RESULT}\`
+          - **Workflow Run:** ${RUN_URL}
+
+          ### Next Steps
+          1. Open the workflow log link above to inspect the failing step.
+          2. If a patch failed to apply due to upstream Iceraven changes, update \`patches/01-hide-status-bar.patch\` or \`scripts/customize-bluebook.sh\`.
+          3. Re-run the workflow manually via **Actions → Build Bluebook Browser → Run workflow**.
+          EOF
+          )"
+
+          if [[ -n "${EXISTING_ISSUE}" ]]; then
+            gh issue comment "${EXISTING_ISSUE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --body "${BODY}"
+          else
+            gh label create "build-failure" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --color "d73a4a" \
+              --description "Automated Bluebook build failure" \
+              2>/dev/null || true
+
+            gh issue create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TITLE}" \
+              --label "build-failure" \
+              --body "${BODY}"
+          fi

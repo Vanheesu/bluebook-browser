@@ -1,0 +1,18 @@
+# Signing keys & secrets (NEVER commit these to a public repository!)
+*.jks
+*.keystore
+*.bks
+*.p12
+*.pem
+*.key
+
+# Build outputs
+*.apk
+*.aab
+*.sha256
+dist_apks/
+upstream/
+
+# OS files
+.DS_Store
+Thumbs.db
